@@ -39,7 +39,8 @@ class ScreenReaderService : AccessibilityService() {
         } catch (_: Exception) {
             return
         }
-        if (!label.equals("Radio", ignoreCase = true)) return
+        val chosen = getSharedPreferences("radio", Context.MODE_PRIVATE).getString("package", null)?.substringBefore('/')
+        if (info != chosen && !label.equals("Radio", ignoreCase = true)) return
 
         // The screen may also list presets, so take the frequency drawn largest.
         var best: String? = null
@@ -72,7 +73,13 @@ class ScreenReaderService : AccessibilityService() {
     }
 
     private fun open(app: String, extraFlags: Int) {
-        val intent = packageManager.getLaunchIntentForPackage(app) ?: return
+        val intent = ('/'.takeIf { it in app }?.let { android.content.ComponentName.unflattenFromString(app) }
+            ?.let { Intent(Intent.ACTION_MAIN).setComponent(it) })
+            ?: packageManager.getLaunchIntentForPackage(app)
+            ?: packageManager.getPackageInfo(app, android.content.pm.PackageManager.GET_ACTIVITIES).activities
+                ?.firstOrNull { it.exported && it.permission == null }
+                ?.let { Intent().setClassName(app, it.name) }
+            ?: return
         startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or extraFlags))
     }
 
