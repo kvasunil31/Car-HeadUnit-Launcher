@@ -28,6 +28,11 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".SplitPanelActivity"
+            android:exported="false"
+            android:resizeableActivity="true"
+            android:taskAffinity="com.ignis.smartlauncher.split" />
         <service
             android:name=".NowPlayingListener"
             android:exported="true"

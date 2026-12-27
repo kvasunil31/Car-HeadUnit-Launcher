@@ -66,10 +66,13 @@ class ScreenReaderService : AccessibilityService() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
         open("com.google.android.apps.maps", 0)
         val handler = Handler(Looper.getMainLooper())
-        handler.postDelayed({ performGlobalAction(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN) }, 1500)
-        if (secondApp != null) {
-            handler.postDelayed({ open(secondApp, Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT) }, 3000)
-        }
+        handler.postDelayed({
+            if (!performGlobalAction(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN)) {
+                android.widget.Toast.makeText(this, "This head unit refused split screen", android.widget.Toast.LENGTH_LONG).show()
+            } else if (secondApp != null) {
+                handler.postDelayed({ open(secondApp, Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT) }, 1500)
+            }
+        }, 1500)
     }
 
     private fun open(app: String, extraFlags: Int) {

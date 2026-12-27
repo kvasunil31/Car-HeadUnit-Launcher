@@ -65,6 +65,7 @@ private var crashHandlerSet = false
 class MainActivity : ComponentActivity() {
     private var showApps by mutableStateOf(false)
     private var pickRadio by mutableStateOf(false)
+    private var pickPhone by mutableStateOf(false)
     private var splitHelp by mutableStateOf(false)
     private var speed by mutableStateOf<Int?>(null)
     private var place by mutableStateOf("")
@@ -159,6 +160,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         showApps = false
         pickRadio = false
+        pickPhone = false
     }
 
     // Hides the system bars again every time the launcher comes back to the front.
@@ -202,13 +204,18 @@ class MainActivity : ComponentActivity() {
                     dismissButton = { TextButton({ splitHelp = false }) { Text("CANCEL") } }
                 )
                 if (showApps) AllApps(
-                    title = if (pickRadio) "CHOOSE YOUR RADIO APP" else "< BACK",
-                    onClose = { showApps = false; pickRadio = false },
+                    title = if (pickRadio) "CHOOSE YOUR RADIO APP" else if (pickPhone) "CHOOSE YOUR PHONE APP" else "< BACK",
+                    onClose = { showApps = false; pickRadio = false; pickPhone = false },
                     onSelect = { name ->
                         if (pickRadio) {
                             saveRadio(name)
                             showApps = false
                             pickRadio = false
+                        }
+                        if (pickPhone) {
+                            getSharedPreferences("radio", Context.MODE_PRIVATE).edit().putString("phone", name).apply()
+                            showApps = false
+                            pickPhone = false
                         }
                         openAppOrMarket(name)
                     }
@@ -230,7 +237,12 @@ class MainActivity : ComponentActivity() {
                     onOpenAmazon = { openAmazonMusic() },
                     readNowPlaying = { nowPlaying() },
                     onAllowAccess = { openNotificationAccess() },
-                    onOpenPhone = { openAppOrMarket("com.android.dialer") },
+                    onOpenPhone = {
+                        val phone = getSharedPreferences("radio", Context.MODE_PRIVATE).getString("phone", null)
+                        if (phone != null && appIntent(phone) != null) openAppOrMarket(phone)
+                        else { pickPhone = true; showApps = true }
+                    },
+                    onChoosePhone = { pickPhone = true; showApps = true },
                     onOpenMusic = { openAppOrMarket("com.google.android.apps.youtube.music") }
                 )
             }
@@ -350,7 +362,7 @@ class MainActivity : ComponentActivity() {
         val service = ScreenReaderService.instance
         if (service == null) {
             splitHelp = true
-        } else service.splitWithMaps(radioApp)
+        } else service.splitWithMaps("$packageName/$packageName.SplitPanelActivity")
     }
 
     // Asks for whichever of the two permissions is still missing.
@@ -371,7 +383,7 @@ class MainActivity : ComponentActivity() {
 }
 
 // Normal launch entry, or the first open screen for apps that have none.
-private fun Context.appIntent(name: String): Intent? {
+internal fun Context.appIntent(name: String): Intent? {
     if ('/' in name) {
         val component = ComponentName.unflattenFromString(name) ?: return null
         val intent = Intent(Intent.ACTION_MAIN).setComponent(component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -427,7 +439,7 @@ private fun AllApps(title: String, onClose: () -> Unit, onSelect: (String) -> Un
             // Some built-in radios have no app icon entry, so add them by name.
             val hidden = manager.getInstalledApplications(0).filter {
                 it.packageName !in listedPackages &&
-                    it.loadLabel(manager).toString().contains("radio", ignoreCase = true) &&
+                    listOf("radio", "phone", "dial", "bluetooth").any { word -> it.loadLabel(manager).toString().contains(word, ignoreCase = true) } &&
                     context.appIntent(it.packageName) != null
             }.map { Triple(it.packageName, it.loadLabel(manager).toString(), it.loadIcon(manager)) }
             (listed + hidden)
@@ -467,6 +479,7 @@ private fun LauncherScreen(
     onOpenRadio: () -> Unit,
     onChooseRadio: () -> Unit,
     onOpenPhone: () -> Unit,
+    onChoosePhone: () -> Unit,
     onOpenMusic: () -> Unit,
     onOpenAmazon: () -> Unit,
     readNowPlaying: () -> String?,
@@ -549,7 +562,7 @@ private fun LauncherScreen(
                 Spacer(Modifier.width(10.dp))
                 Text("IGNIS SMART", color = c.text, fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
                 Spacer(Modifier.weight(1f))
-                Text("V1.4", color = c.muted, fontSize = 12.sp)
+                Text("V1.5", color = c.muted, fontSize = 12.sp)
                 Spacer(Modifier.width(12.dp))
                 Icon(Icons.Default.Home, "Refresh", tint = c.accent,
                     modifier = Modifier.size(40.dp).clickable(onClick = onRefresh).padding(4.dp))
@@ -616,7 +629,7 @@ private fun LauncherScreen(
             }
             Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 DashboardTile("WI-FI", "Wi-Fi settings", Icons.Default.Wifi, Modifier.weight(1f), onOpenWifi)
-                DashboardTile("CALLS", "Phone app", Icons.Default.Call, Modifier.weight(1f), onOpenPhone)
+                DashboardTile("CALLS", "Hold to change app", Icons.Default.Call, Modifier.weight(1f), onOpenPhone, onChoosePhone)
             }
             Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 DashboardTile("MUSIC", "Music app", Icons.Default.MusicNote, Modifier.weight(1f), onOpenMusic)
