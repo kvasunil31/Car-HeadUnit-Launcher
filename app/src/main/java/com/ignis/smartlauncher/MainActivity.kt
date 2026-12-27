@@ -115,11 +115,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onStart() {
-        super.onStart()
-        startLocation()
-    }
-
     override fun onStop() {
         (getSystemService(Context.LOCATION_SERVICE) as LocationManager).removeUpdates(locationListener)
         super.onStop()
@@ -127,12 +122,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        hideBars()
-    }
-
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
-        super.onRequestPermissionsResult(code, permissions, results)
+        // Also picks up location right after the permission dialog closes.
         startLocation()
+        hideBars()
     }
 
     // Restarts the launcher after a crash, at most once every 15 seconds to avoid a loop.
