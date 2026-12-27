@@ -11,6 +11,16 @@ import android.media.session.PlaybackState
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -38,6 +48,14 @@ import java.util.Date
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
+    private var showApps by mutableStateOf(false)
+
+    // Pressing Home while the app list is open returns to the dashboard.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        showApps = false
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.decorView.systemUiVisibility = (
@@ -51,10 +69,14 @@ class MainActivity : ComponentActivity() {
                 surface = Color(0xFF263544),
                 primary = Color(0xFF8CC8FF)
             )) {
-                LauncherScreen(
+                if (showApps) AllApps(onClose = { showApps = false })
+                else LauncherScreen(
+                    onOpenApps = { showApps = true },
+                    mapsActive = { mapsActive() },
+                    onSplit = { splitMaps() },
                     onOpenWifi = { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) },
                     onOpenBluetooth = { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) },
-                    onOpenMaps = { openAppOrMarket("com.google.android.apps.maps") },
+                    onOpenMaps = { openAppOrMarket(MAPS) },
                     onOpenRadio = { openRadioApp() },
                     onOpenAmazon = { openAmazonMusic() },
                     readNowPlaying = { nowPlaying() },
@@ -139,14 +161,106 @@ class MainActivity : ComponentActivity() {
             extras?.getCharSequence("android.title"),
             extras?.getCharSequence("android.text")
         ).joinToString(" · ")
-        return text.ifBlank { "No station or song info" }
+        if (text.isNotBlank()) return text
+        if (ScreenReaderService.instance == null) return null
+        return ScreenReaderService.lastStation(this)?.let { "FM $it (last seen)" }
+            ?: "Open Radio once to read the station"
     }
 
+    private fun mapsActive(): Boolean {
+        val navigating = try {
+            NowPlayingListener.instance?.activeNotifications
+                ?.any { it.packageName == MAPS && it.isOngoing } == true
+        } catch (_: SecurityException) {
+            false
+        }
+        return navigating || ScreenReaderService.lastApp == MAPS
+    }
+
+    private fun splitMaps() {
+        val service = ScreenReaderService.instance
+        if (service == null) openSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+        else service.splitWithMaps(radioApp)
+    }
+
+    // Asks for whichever of the two permissions is still missing.
     private fun openNotificationAccess() {
+        openSettings(
+            if (!hasNotificationAccess()) "android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"
+            else Settings.ACTION_ACCESSIBILITY_SETTINGS
+        )
+    }
+
+    private fun openSettings(action: String) {
         try {
-            startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"))
+            startActivity(Intent(action))
         } catch (_: Exception) {
             startActivity(Intent(Settings.ACTION_SETTINGS))
+        }
+    }
+}
+
+private const val MAPS = "com.google.android.apps.maps"
+
+private data class Palette(val background: Color, val card: Color, val text: Color, val muted: Color, val accent: Color)
+
+private val NightColors = Palette(Color(0xFF101820), Color(0xFF263544), Color.White, Color(0xFFB8C4D0), Color(0xFF8CC8FF))
+private val DayColors = Palette(Color(0xFFE9EEF5), Color.White, Color(0xFF0B1520), Color(0xFF3D4C5C), Color(0xFF0B63C4))
+private val LocalColors = staticCompositionLocalOf { NightColors }
+
+@Composable
+private fun SmallButton(title: String, icon: ImageVector, c: Palette, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier.width(76.dp).fillMaxHeight()
+            .background(c.card, RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(icon, contentDescription = null, tint = c.accent, modifier = Modifier.size(26.dp))
+        Text(title, color = c.text, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+private data class AppEntry(val name: String, val packageName: String, val icon: Bitmap)
+
+@Composable
+private fun AllApps(onClose: () -> Unit) {
+    val context = LocalContext.current
+    var apps by remember { mutableStateOf(emptyList<AppEntry>()) }
+    LaunchedEffect(Unit) {
+        apps = withContext(Dispatchers.IO) {
+            val manager = context.packageManager
+            val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            manager.queryIntentActivities(query, 0)
+                .filter { it.activityInfo.packageName != context.packageName }
+                .map {
+                    val bitmap = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
+                    val drawable = it.loadIcon(manager)
+                    drawable.setBounds(0, 0, 96, 96)
+                    drawable.draw(Canvas(bitmap))
+                    AppEntry(it.loadLabel(manager).toString(), it.activityInfo.packageName, bitmap)
+                }
+                .sortedBy { it.name.lowercase() }
+        }
+    }
+    BackHandler(onBack = onClose)
+    Column(Modifier.fillMaxSize().background(NightColors.background).padding(20.dp)) {
+        Text("< BACK", color = NightColors.accent, fontSize = 20.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.clickable(onClick = onClose).padding(8.dp))
+        LazyVerticalGrid(columns = GridCells.Adaptive(110.dp), modifier = Modifier.fillMaxSize()) {
+            items(apps) { app ->
+                Column(
+                    modifier = Modifier.clickable {
+                        context.packageManager.getLaunchIntentForPackage(app.packageName)
+                            ?.let { context.startActivity(it) }
+                    }.padding(10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Image(app.icon.asImageBitmap(), contentDescription = null, modifier = Modifier.size(56.dp))
+                    Text(app.name, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
         }
     }
 }
@@ -161,17 +275,28 @@ private fun LauncherScreen(
     onOpenMusic: () -> Unit,
     onOpenAmazon: () -> Unit,
     readNowPlaying: () -> String?,
-    onAllowAccess: () -> Unit
+    onAllowAccess: () -> Unit,
+    onOpenApps: () -> Unit,
+    mapsActive: () -> Boolean,
+    onSplit: () -> Unit
 ) {
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var weather by remember { mutableStateOf("") }
     var weatherDetail by remember { mutableStateOf("") }
     var playing by remember { mutableStateOf<String?>(null) }
 
+    var apiDay by remember { mutableStateOf<Boolean?>(null) }
+    var showSplit by remember { mutableStateOf(false) }
+    // Sunrise and sunset from the weather service; 6 AM to 6 PM when offline.
+    val hour = java.util.Calendar.getInstance().apply { timeInMillis = now }.get(java.util.Calendar.HOUR_OF_DAY)
+    val isDay = apiDay ?: (hour in 6..17)
+    val c = if (isDay) DayColors else NightColors
+
     LaunchedEffect(Unit) {
         while (true) {
             now = System.currentTimeMillis()
             playing = readNowPlaying()
+            showSplit = mapsActive()
             delay(1000)
         }
     }
@@ -179,7 +304,7 @@ private fun LauncherScreen(
         while (true) {
             try {
                 val result = withContext(Dispatchers.IO) {
-                    val url = URL("https://api.open-meteo.com/v1/forecast?latitude=17.3850&longitude=78.4867&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m&timezone=Asia%2FKolkata")
+                    val url = URL("https://api.open-meteo.com/v1/forecast?latitude=17.3850&longitude=78.4867&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,is_day&timezone=Asia%2FKolkata")
                     val connection = url.openConnection()
                     connection.connectTimeout = 10_000
                     connection.readTimeout = 10_000
@@ -190,6 +315,7 @@ private fun LauncherScreen(
                     val wind = current.getDouble("wind_speed_10m").toInt()
                     val code = current.getInt("weather_code")
                     val label = weatherLabel(code)
+                    apiDay = current.getInt("is_day") == 1
                     "$temp°C|$label|Humidity $humidity% · Wind $wind km/h"
                 }
                 val parts = result.split("|")
@@ -198,6 +324,7 @@ private fun LauncherScreen(
                     parts.getOrElse(2) { "Hyderabad" }
             } catch (_: Exception) {
                 weather = ""
+                apiDay = null
             }
             // Retry soon while offline, otherwise refresh every 30 minutes.
             delay(if (weather.isEmpty()) 30_000L else 30 * 60 * 1000L)
@@ -208,8 +335,9 @@ private fun LauncherScreen(
     val amPm = remember(now) { SimpleDateFormat("a", Locale.getDefault()).format(Date(now)) }
     val date = remember(now) { SimpleDateFormat("EEEE, dd MMMM yyyy", Locale.getDefault()).format(Date(now)).uppercase(Locale.getDefault()) }
 
+    CompositionLocalProvider(LocalColors provides c) {
     Row(
-        modifier = Modifier.fillMaxSize().background(Color(0xFF101820)).padding(22.dp),
+        modifier = Modifier.fillMaxSize().background(c.background).padding(22.dp),
         horizontalArrangement = Arrangement.spacedBy(20.dp)
     ) {
         Column(
@@ -217,22 +345,22 @@ private fun LauncherScreen(
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.DirectionsCar, null, tint = Color(0xFF8CC8FF), modifier = Modifier.size(30.dp))
+                Icon(Icons.Default.DirectionsCar, null, tint = c.accent, modifier = Modifier.size(30.dp))
                 Spacer(Modifier.width(10.dp))
-                Text("IGNIS SMART", color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
+                Text("IGNIS SMART", color = c.text, fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
                 Spacer(Modifier.weight(1f))
-                Text("V1.1", color = Color(0xFF9BAAB8), fontSize = 12.sp)
+                Text("V1.2", color = c.muted, fontSize = 12.sp)
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.Bottom) {
-                    Text(time, color = Color.White, fontSize = 92.sp, fontWeight = FontWeight.Black, lineHeight = 94.sp)
+                    Text(time, color = c.text, fontSize = 92.sp, fontWeight = FontWeight.Black, lineHeight = 94.sp)
                     Spacer(Modifier.width(8.dp))
-                    Text(amPm, color = Color(0xFF8CC8FF), fontSize = 26.sp, fontWeight = FontWeight.Black, modifier = Modifier.padding(bottom = 12.dp))
+                    Text(amPm, color = c.accent, fontSize = 26.sp, fontWeight = FontWeight.Black, modifier = Modifier.padding(bottom = 12.dp))
                 }
                 Text(
                     date,
-                    color = Color.White,
+                    color = c.text,
                     fontSize = 24.sp,
                     fontWeight = FontWeight.Black,
                     letterSpacing = 0.7.sp,
@@ -241,23 +369,31 @@ private fun LauncherScreen(
                 Spacer(Modifier.height(5.dp))
                 if (weather.isNotEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.WbSunny, null, tint = Color(0xFFFFC857), modifier = Modifier.size(44.dp))
+                        Icon(if (isDay) Icons.Default.WbSunny else Icons.Default.NightsStay, null, tint = Color(0xFFFFC857), modifier = Modifier.size(44.dp))
                         Spacer(Modifier.width(10.dp))
                         Column {
-                            Text(weather, color = Color.White, fontSize = 40.sp, fontWeight = FontWeight.Black)
-                            Text(weatherDetail, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 2)
+                            Text(weather, color = c.text, fontSize = 40.sp, fontWeight = FontWeight.Black)
+                            Text(weatherDetail, color = c.text, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 2)
                         }
                     }
                 }
             }
-            Column(
-                modifier = Modifier.fillMaxWidth()
-                    .background(Color(0xFF263544), RoundedCornerShape(14.dp))
-                    .clickable(enabled = playing == null, onClick = onAllowAccess)
-                    .padding(12.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth().height(64.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("NOW PLAYING", color = Color(0xFF8CC8FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                Text(playing ?: "Tap to allow access", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                Column(
+                    modifier = Modifier.weight(1f).fillMaxHeight()
+                        .background(c.card, RoundedCornerShape(14.dp))
+                        .clickable(onClick = { if (playing == null) onAllowAccess() })
+                        .padding(horizontal = 12.dp),
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text("NOW PLAYING", color = c.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(playing ?: "Tap to allow access", color = c.text, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                SmallButton("ALL APPS", Icons.Default.Apps, c, onOpenApps)
+                if (showSplit) SmallButton("SPLIT", Icons.Default.VerticalSplit, c, onSplit)
             }
         }
 
@@ -280,6 +416,7 @@ private fun LauncherScreen(
             }
         }
     }
+    }
 }
 
 @Composable
@@ -290,19 +427,20 @@ private fun DashboardTile(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
+    val c = LocalColors.current
     Column(
         modifier = modifier.fillMaxHeight()
-            .background(Color(0xFF263544), RoundedCornerShape(18.dp))
+            .background(c.card, RoundedCornerShape(18.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.Start
     ) {
-        Icon(icon, contentDescription = null, tint = Color(0xFF8CC8FF), modifier = Modifier.size(30.dp))
+        Icon(icon, contentDescription = null, tint = c.accent, modifier = Modifier.size(30.dp))
         Spacer(Modifier.height(10.dp))
-        Text(title, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.5.sp)
+        Text(title, color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.5.sp)
         Spacer(Modifier.height(3.dp))
-        Text(subtitle, color = Color(0xFFB8C4D0), fontSize = 11.sp)
+        Text(subtitle, color = c.muted, fontSize = 11.sp)
     }
 }
 
