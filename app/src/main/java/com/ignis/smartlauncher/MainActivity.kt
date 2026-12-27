@@ -1,6 +1,11 @@
 package com.ignis.smartlauncher
 
 import android.Manifest
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import android.bluetooth.BluetoothAdapter
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.app.AlarmManager
 import android.app.PendingIntent
 import android.location.Geocoder
@@ -67,6 +72,7 @@ class MainActivity : ComponentActivity() {
     private var pickRadio by mutableStateOf(false)
     private var pickPhone by mutableStateOf(false)
     private var splitHelp by mutableStateOf(false)
+    private var report by mutableStateOf<String?>(null)
     private var speed by mutableStateOf<Int?>(null)
     private var place by mutableStateOf("")
     private var position by mutableStateOf<Pair<Double, Double>?>(null)
@@ -127,6 +133,28 @@ class MainActivity : ComponentActivity() {
         hideBars()
     }
 
+    // Name of the connected Wi-Fi network. Needs Location to be on.
+    @Suppress("DEPRECATION")
+    private fun wifiName(): String = try {
+        val info = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).connectionInfo
+        val name = info?.ssid?.trim('"')
+        if (info?.supplicantState != android.net.wifi.SupplicantState.COMPLETED) "Not connected"
+        else if (name == null || name == "<unknown ssid>") "Connected" else name
+    } catch (_: Exception) {
+        "Wi-Fi settings"
+    }
+
+    // Connected paired devices. Head units with a separate Bluetooth module report none.
+    @Suppress("DEPRECATION", "MissingPermission")
+    private fun bluetoothName(): String = try {
+        BluetoothAdapter.getDefaultAdapter()?.bondedDevices
+            ?.filter { it.javaClass.getMethod("isConnected").invoke(it) == true }
+            ?.joinToString { it.name ?: "Device" }
+            ?.ifBlank { null } ?: "Bluetooth settings"
+    } catch (_: Exception) {
+        "Bluetooth settings"
+    }
+
     // Restarts the launcher after a crash, at most once every 15 seconds to avoid a loop.
     private fun restartOnCrash() {
         val app = applicationContext
@@ -181,6 +209,8 @@ class MainActivity : ComponentActivity() {
         radioApp = findRadio()
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 1)
+        } else if (Build.VERSION.SDK_INT >= 31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 2)
         }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(
@@ -195,6 +225,14 @@ class MainActivity : ComponentActivity() {
                     confirmButton = { TextButton({ splitHelp = false; openSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS) }) { Text("OPEN") } },
                     dismissButton = { TextButton({ splitHelp = false }) { Text("CANCEL") } }
                 )
+                report?.let { details ->
+                    AlertDialog(
+                        onDismissRequest = { report = null },
+                        title = { Text("Radio details") },
+                        text = { Text(details, fontSize = 13.sp, modifier = Modifier.verticalScroll(rememberScrollState())) },
+                        confirmButton = { TextButton({ report = null }) { Text("CLOSE") } }
+                    )
+                }
                 if (showApps) AllApps(
                     title = if (pickRadio) "CHOOSE YOUR RADIO APP" else if (pickPhone) "CHOOSE YOUR PHONE APP" else "< BACK",
                     onClose = { showApps = false; pickRadio = false; pickPhone = false },
@@ -215,6 +253,15 @@ class MainActivity : ComponentActivity() {
                 else LauncherScreen(
                     onOpenApps = { showApps = true },
                     onRefresh = { recreate() },
+                    onShowReport = {
+                        val prefs = getSharedPreferences("radio", Context.MODE_PRIVATE)
+                        report = "Screen reader: ${if (ScreenReaderService.instance != null) "ON" else "OFF"}\n" +
+                            "Chosen radio: ${prefs.getString("package", "none")}\n" +
+                            "Media apps: ${mediaSessions().joinToString { it.packageName }.ifBlank { "none" }}\n" +
+                            (prefs.getString("report", null) ?: "Radio screen not read yet")
+                    },
+                    wifiName = { wifiName() },
+                    bluetoothName = { bluetoothName() },
                     onOpenSettings = { openSettings(Settings.ACTION_SETTINGS) },
                     speed = { speed?.takeIf { System.currentTimeMillis() - lastFix < 5000 } },
                     place = { place },
@@ -312,7 +359,6 @@ class MainActivity : ComponentActivity() {
     private fun MediaController.isPlaying() = playbackState?.state == PlaybackState.STATE_PLAYING
 
     private fun nowPlaying(): String? {
-        if (!hasNotificationAccess()) return null
         val playing = mediaSessions().firstOrNull { it.isPlaying() }
         if (playing != null) {
             val data = playing.metadata
@@ -336,7 +382,7 @@ class MainActivity : ComponentActivity() {
         ).joinToString(" · ")
         if (text.isNotBlank()) return text
         if (ScreenReaderService.instance == null) return null
-        return ScreenReaderService.lastStation(this)?.let { "FM $it (last seen)" }
+        return ScreenReaderService.lastStation(this)?.let { stationLabel(it) }
             ?: "Open Radio once to read the station"
     }
 
@@ -360,8 +406,8 @@ class MainActivity : ComponentActivity() {
     // Asks for whichever of the two permissions is still missing.
     private fun openNotificationAccess() {
         openSettings(
-            if (!hasNotificationAccess()) "android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"
-            else Settings.ACTION_ACCESSIBILITY_SETTINGS
+            if (ScreenReaderService.instance == null) Settings.ACTION_ACCESSIBILITY_SETTINGS
+            else "android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"
         )
     }
 
@@ -463,6 +509,7 @@ private fun AllApps(title: String, onClose: () -> Unit, onSelect: (String) -> Un
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LauncherScreen(
     onOpenWifi: () -> Unit,
@@ -480,6 +527,9 @@ private fun LauncherScreen(
     mapsActive: () -> Boolean,
     onSplit: () -> Unit,
     onRefresh: () -> Unit,
+    onShowReport: () -> Unit,
+    wifiName: () -> String,
+    bluetoothName: () -> String,
     onOpenSettings: () -> Unit,
     speed: () -> Int?,
     place: () -> String,
@@ -490,6 +540,8 @@ private fun LauncherScreen(
     var weatherDetail by remember { mutableStateOf("") }
     var playing by remember { mutableStateOf<String?>(null) }
 
+    var wifi by remember { mutableStateOf("") }
+    var bluetooth by remember { mutableStateOf("") }
     var apiDay by remember { mutableStateOf<Boolean?>(null) }
     var showSplit by remember { mutableStateOf(false) }
     // Sunrise and sunset from the weather service; 6 AM to 6 PM when offline.
@@ -501,6 +553,8 @@ private fun LauncherScreen(
         while (true) {
             now = System.currentTimeMillis()
             playing = readNowPlaying()
+            wifi = wifiName()
+            bluetooth = bluetoothName()
             showSplit = mapsActive()
             delay(1000)
         }
@@ -554,7 +608,7 @@ private fun LauncherScreen(
                 Spacer(Modifier.width(10.dp))
                 Text("IGNIS SMART", color = c.text, fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
                 Spacer(Modifier.weight(1f))
-                Text("V1.5", color = c.muted, fontSize = 12.sp)
+                Text("V1.7", color = c.muted, fontSize = 12.sp)
                 Spacer(Modifier.width(12.dp))
                 Icon(Icons.Default.Home, "Refresh", tint = c.accent,
                     modifier = Modifier.size(40.dp).clickable(onClick = onRefresh).padding(4.dp))
@@ -599,7 +653,7 @@ private fun LauncherScreen(
                 Column(
                     modifier = Modifier.weight(1f).fillMaxHeight()
                         .background(c.card, RoundedCornerShape(14.dp))
-                        .clickable(onClick = { if (playing == null) onAllowAccess() })
+                        .combinedClickable(onClick = { if (playing == null) onAllowAccess() }, onLongClick = onShowReport)
                         .padding(horizontal = 12.dp),
                     verticalArrangement = Arrangement.Center
                 ) {
@@ -615,19 +669,22 @@ private fun LauncherScreen(
             modifier = Modifier.weight(1f).fillMaxHeight(),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                DashboardTile("RADIO", "Hold to change app", Icons.Default.Radio, Modifier.weight(1f), onOpenRadio, onChooseRadio)
-                DashboardTile("BLUETOOTH", "Bluetooth settings", Icons.Default.Bluetooth, Modifier.weight(1f), onOpenBluetooth)
-            }
-            Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                DashboardTile("WI-FI", "Wi-Fi settings", Icons.Default.Wifi, Modifier.weight(1f), onOpenWifi)
-                DashboardTile("CALLS", "Hold to change app", Icons.Default.Call, Modifier.weight(1f), onOpenPhone, onChoosePhone)
-            }
-            Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                DashboardTile("MUSIC", "Music app", Icons.Default.MusicNote, Modifier.weight(1f), onOpenMusic)
-                DashboardTile("AMAZON", "Amazon Music", Icons.Default.LibraryMusic, Modifier.weight(1f), onOpenAmazon)
-                DashboardTile("MAPS", "Navigation", Icons.Default.Map, Modifier.weight(1f), onOpenMaps)
-                DashboardTile("SETTINGS", "System", Icons.Default.Settings, Modifier.weight(1f), onOpenSettings)
+            val tiles = listOf(
+                Tile("RADIO", "Hold to change", Icons.Default.Radio, onOpenRadio, onChooseRadio),
+                Tile("BLUETOOTH", bluetooth, Icons.Default.Bluetooth, onOpenBluetooth),
+                Tile("WI-FI", wifi, Icons.Default.Wifi, onOpenWifi),
+                Tile("CALLS", "Hold to change", Icons.Default.Call, onOpenPhone, onChoosePhone),
+                Tile("MUSIC", "Music app", Icons.Default.MusicNote, onOpenMusic),
+                Tile("AMAZON", "Amazon Music", Icons.Default.LibraryMusic, onOpenAmazon),
+                Tile("MAPS", "Navigation", Icons.Default.Map, onOpenMaps),
+                Tile("SETTINGS", "System", Icons.Default.Settings, onOpenSettings)
+            )
+            tiles.chunked(if (tiles.size <= 4) 2 else 3).forEach { row ->
+                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    row.forEach { t ->
+                        DashboardTile(t.title, t.subtitle, t.icon, Modifier.weight(1f), t.onClick, t.onLongClick)
+                    }
+                }
             }
         }
     }
@@ -657,8 +714,32 @@ private fun DashboardTile(
         Spacer(Modifier.height(10.dp))
         Text(title, color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.5.sp)
         Spacer(Modifier.height(3.dp))
-        Text(subtitle, color = c.muted, fontSize = 11.sp)
+        Text(subtitle, color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
+}
+
+private data class Tile(
+    val title: String,
+    val subtitle: String,
+    val icon: ImageVector,
+    val onClick: () -> Unit,
+    val onLongClick: (() -> Unit)? = null
+)
+
+// Hyderabad stations. Other frequencies are shown as numbers.
+private fun stationLabel(frequency: String): String {
+    val name = when (frequency.toFloatOrNull()?.let { Math.round(it * 10) }) {
+        904 -> "Bol Radio"
+        911 -> "Radio City"
+        927 -> "BIG FM"
+        935 -> "Red FM"
+        983 -> "Radio Mirchi"
+        1028 -> "Vividh Bharati"
+        1064 -> "Magic FM"
+        1078 -> "Radio Charminar"
+        else -> null
+    }
+    return if (name == null) "FM $frequency" else "$name · $frequency"
 }
 
 private fun weatherLabel(code: Int): String = when (code) {

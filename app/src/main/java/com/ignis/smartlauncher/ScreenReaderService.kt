@@ -12,7 +12,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 
 // Reads the FM frequency from the radio screen and switches to split screen.
 class ScreenReaderService : AccessibilityService() {
-    private val frequency = Regex("^(8[7-9]|9[0-9]|10[0-8])[.][0-9]{1,2}( ?MHz)?$", RegexOption.IGNORE_CASE)
+    private val frequency = Regex("(?<![0-9.])(8[7-9]|9[0-9]|10[0-8])[.][0-9]{1,2}(?![0-9])")
 
     override fun onServiceConnected() {
         instance = this
@@ -45,19 +45,27 @@ class ScreenReaderService : AccessibilityService() {
         // The screen may also list presets, so take the frequency drawn largest.
         var best: String? = null
         var bestHeight = 0
+        val seen = StringBuilder()
         fun visit(node: AccessibilityNodeInfo) {
-            val text = node.text?.toString()?.trim()
-            if (text != null && frequency.matches(text)) {
+            (node.text ?: node.contentDescription)?.let {
+                seen.append(node.viewIdResourceName?.substringAfter('/') ?: "-").append(": ").append(it).append('\n')
+            }
+            val text = (node.text ?: node.contentDescription)?.toString()
+            val match = text?.let { frequency.find(it) }
+            if (match != null) {
                 val bounds = Rect()
                 node.getBoundsInScreen(bounds)
                 if (bounds.height() > bestHeight) {
                     bestHeight = bounds.height()
-                    best = text.substringBefore(" ").replace("MHz", "", ignoreCase = true)
+                    best = match.value
                 }
             }
             for (i in 0 until node.childCount) node.getChild(i)?.let { visit(it) }
         }
         visit(root)
+        getSharedPreferences("radio", Context.MODE_PRIVATE).edit()
+            .putString("report", "App: $info\n" + seen.toString().take(2000).ifBlank { "No readable text on this screen" })
+            .apply()
         best?.let { getSharedPreferences("radio", Context.MODE_PRIVATE).edit().putString("station", it).apply() }
     }
 
