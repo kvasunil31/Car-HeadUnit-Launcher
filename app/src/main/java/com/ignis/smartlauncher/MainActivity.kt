@@ -1,6 +1,13 @@
 package com.ignis.smartlauncher
 
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -49,6 +56,9 @@ class MainActivity : ComponentActivity() {
                     onOpenBluetooth = { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) },
                     onOpenMaps = { openAppOrMarket("com.google.android.apps.maps") },
                     onOpenRadio = { openRadioApp() },
+                    onOpenAmazon = { openAmazonMusic() },
+                    readNowPlaying = { nowPlaying() },
+                    onAllowAccess = { openNotificationAccess() },
                     onOpenPhone = { openAppOrMarket("com.android.dialer") },
                     onOpenMusic = { openAppOrMarket("com.google.android.apps.youtube.music") }
                 )
@@ -62,12 +72,82 @@ class MainActivity : ComponentActivity() {
         else startActivity(Intent(Settings.ACTION_SETTINGS))
     }
 
+    // Finds the head unit's own radio app by its name, so no package name is needed.
+    private val radioApp: String? by lazy {
+        val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        packageManager.queryIntentActivities(query, 0)
+            .firstOrNull { it.loadLabel(packageManager).toString().equals("Radio", ignoreCase = true) }
+            ?.activityInfo?.packageName
+    }
+
     private fun openRadioApp() {
-        // Radio integration is head-unit specific; this tries common radio package names.
-        val candidates = listOf("com.android.fmradio", "com.ts.radio", "com.syu.radio", "com.tw.radio")
-        val intent = candidates.firstNotNullOfOrNull { packageManager.getLaunchIntentForPackage(it) }
-        if (intent != null) startActivity(intent)
-        else startActivity(Intent(Settings.ACTION_SETTINGS))
+        val radio = radioApp
+        val others = mediaSessions().filter { it.packageName != radio && it.isPlaying() }
+        others.forEach { it.transportControls.pause() }
+        if (audio().isMusicActive) takeAudioFocus()
+        openAppOrMarket(radio ?: "com.ts.radio")
+    }
+
+    private fun openAmazonMusic() {
+        // Asks the radio to stop. Skipped if music is already playing, so it isn't paused.
+        if (!audio().isMusicActive) takeAudioFocus()
+        openAppOrMarket("com.amazon.mp3")
+    }
+
+    private fun audio() = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+    @Suppress("DEPRECATION")
+    private fun takeAudioFocus() {
+        val listener = AudioManager.OnAudioFocusChangeListener { }
+        audio().requestAudioFocus(listener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+        audio().abandonAudioFocus(listener)
+    }
+
+    private fun hasNotificationAccess(): Boolean =
+        Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
+            ?.contains(packageName) == true
+
+    private fun mediaSessions(): List<MediaController> = try {
+        val manager = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+        manager.getActiveSessions(ComponentName(this, NowPlayingListener::class.java))
+    } catch (_: SecurityException) {
+        emptyList()
+    }
+
+    private fun MediaController.isPlaying() = playbackState?.state == PlaybackState.STATE_PLAYING
+
+    private fun nowPlaying(): String? {
+        if (!hasNotificationAccess()) return null
+        val playing = mediaSessions().firstOrNull { it.isPlaying() }
+        if (playing != null) {
+            val data = playing.metadata
+            val text = listOfNotNull(
+                data?.getString(MediaMetadata.METADATA_KEY_TITLE),
+                data?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+            ).joinToString(" · ")
+            if (text.isNotBlank()) return text
+        }
+        // Fallback: whatever the radio app shows in its notification.
+        val radio = radioApp
+        val extras = try {
+            NowPlayingListener.instance?.activeNotifications
+                ?.firstOrNull { it.packageName == radio }?.notification?.extras
+        } catch (_: SecurityException) {
+            null
+        }
+        val text = listOfNotNull(
+            extras?.getCharSequence("android.title"),
+            extras?.getCharSequence("android.text")
+        ).joinToString(" · ")
+        return text.ifBlank { "No station or song info" }
+    }
+
+    private fun openNotificationAccess() {
+        try {
+            startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"))
+        } catch (_: Exception) {
+            startActivity(Intent(Settings.ACTION_SETTINGS))
+        }
     }
 }
 
@@ -78,15 +158,20 @@ private fun LauncherScreen(
     onOpenMaps: () -> Unit,
     onOpenRadio: () -> Unit,
     onOpenPhone: () -> Unit,
-    onOpenMusic: () -> Unit
+    onOpenMusic: () -> Unit,
+    onOpenAmazon: () -> Unit,
+    readNowPlaying: () -> String?,
+    onAllowAccess: () -> Unit
 ) {
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var weather by remember { mutableStateOf("Loading weather…") }
-    var weatherDetail by remember { mutableStateOf("Hyderabad · Live forecast") }
+    var weather by remember { mutableStateOf("") }
+    var weatherDetail by remember { mutableStateOf("") }
+    var playing by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         while (true) {
             now = System.currentTimeMillis()
+            playing = readNowPlaying()
             delay(1000)
         }
     }
@@ -95,7 +180,10 @@ private fun LauncherScreen(
             try {
                 val result = withContext(Dispatchers.IO) {
                     val url = URL("https://api.open-meteo.com/v1/forecast?latitude=17.3850&longitude=78.4867&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m&timezone=Asia%2FKolkata")
-                    val text = url.readText()
+                    val connection = url.openConnection()
+                    connection.connectTimeout = 10_000
+                    connection.readTimeout = 10_000
+                    val text = connection.getInputStream().bufferedReader().use { it.readText() }
                     val current = JSONObject(text).getJSONObject("current")
                     val temp = current.getDouble("temperature_2m").toInt()
                     val humidity = current.getInt("relative_humidity_2m")
@@ -109,10 +197,10 @@ private fun LauncherScreen(
                 weatherDetail = parts.getOrElse(1) { "Weather unavailable" } + " · " +
                     parts.getOrElse(2) { "Hyderabad" }
             } catch (_: Exception) {
-                weather = "--°C"
-                weatherDetail = "Weather unavailable · Check internet"
+                weather = ""
             }
-            delay(30 * 60 * 1000L)
+            // Retry soon while offline, otherwise refresh every 30 minutes.
+            delay(if (weather.isEmpty()) 30_000L else 30 * 60 * 1000L)
         }
     }
 
@@ -133,34 +221,44 @@ private fun LauncherScreen(
                 Spacer(Modifier.width(10.dp))
                 Text("IGNIS SMART", color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
                 Spacer(Modifier.weight(1f))
-                Text("V1.0", color = Color(0xFF9BAAB8), fontSize = 12.sp)
+                Text("V1.1", color = Color(0xFF9BAAB8), fontSize = 12.sp)
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.Bottom) {
-                    Text(time, color = Color.White, fontSize = 76.sp, fontWeight = FontWeight.Bold, lineHeight = 78.sp)
+                    Text(time, color = Color.White, fontSize = 92.sp, fontWeight = FontWeight.Black, lineHeight = 94.sp)
                     Spacer(Modifier.width(8.dp))
-                    Text(amPm, color = Color(0xFF8CC8FF), fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 12.dp))
+                    Text(amPm, color = Color(0xFF8CC8FF), fontSize = 26.sp, fontWeight = FontWeight.Black, modifier = Modifier.padding(bottom = 12.dp))
                 }
                 Text(
                     date,
                     color = Color.White,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Black,
                     letterSpacing = 0.7.sp,
                     lineHeight = 26.sp
                 )
                 Spacer(Modifier.height(5.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.WbSunny, null, tint = Color(0xFFFFC857), modifier = Modifier.size(36.dp))
-                    Spacer(Modifier.width(10.dp))
-                    Column {
-                        Text(weather, color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold)
-                        Text(weatherDetail, color = Color(0xFFB8C4D0), fontSize = 12.sp, maxLines = 2)
+                if (weather.isNotEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.WbSunny, null, tint = Color(0xFFFFC857), modifier = Modifier.size(44.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(weather, color = Color.White, fontSize = 40.sp, fontWeight = FontWeight.Black)
+                            Text(weatherDetail, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 2)
+                        }
                     }
                 }
             }
-            Text("HYDERABAD WEATHER · AUTO REFRESH 30 MIN", color = Color(0xFF8293A2), fontSize = 10.sp, letterSpacing = 0.8.sp)
+            Column(
+                modifier = Modifier.fillMaxWidth()
+                    .background(Color(0xFF263544), RoundedCornerShape(14.dp))
+                    .clickable(enabled = playing == null, onClick = onAllowAccess)
+                    .padding(12.dp)
+            ) {
+                Text("NOW PLAYING", color = Color(0xFF8CC8FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text(playing ?: "Tap to allow access", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            }
         }
 
         Column(
@@ -177,6 +275,7 @@ private fun LauncherScreen(
             }
             Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 DashboardTile("MUSIC", "Music app", Icons.Default.MusicNote, Modifier.weight(1f), onOpenMusic)
+                DashboardTile("AMAZON", "Amazon Music", Icons.Default.LibraryMusic, Modifier.weight(1f), onOpenAmazon)
                 DashboardTile("MAPS", "Navigation", Icons.Default.Map, Modifier.weight(1f), onOpenMaps)
             }
         }
